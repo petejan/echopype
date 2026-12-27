@@ -111,7 +111,12 @@ class EchoData:
             fpath = self.converted_raw_path
         repr_str = "No data found."
         if self._tree is not None:
-            repr_str = tree_repr(self._tree)
+            try:
+                repr_str = tree_repr(self._tree)
+            except KeyError:
+                # Support dynamically named groups, including
+                # Vendor_specific/Beam_groupN, in the text representation.
+                repr_str = repr(self._tree)
         return f"<EchoData: standardized raw data from {fpath}>\n{repr_str}"
 
     def __repr__(self) -> str:

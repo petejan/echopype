@@ -219,20 +219,9 @@ class SetGroupsEK80(SetGroupsBase):
             for param in params:
                 var[param].append(data[param])
 
-        # obtain the correct beam_group and corresponding description from beamgroups_possible
-        for idx, beam in enumerate(beam_group_type):
-            if beam is None:
-                # obtain values from an element where the key 'descr' does not have keys
-                self._beamgroups.append(self.beamgroups_possible[idx])
-            else:
-                # obtain values from an element where the key 'descr' DOES have keys
-                self._beamgroups.append(
-                    {
-                        "name": self.beamgroups_possible[idx]["name"],
-                        "descr": self.beamgroups_possible[idx]["descr"][beam],
-                    }
-                )
-
+        # set_beam now populates self._beamgroups dynamically.
+        if not getattr(self, "_beamgroups", None):
+            raise ValueError("Call set_beam before set_sonar")
         # Add beam_group and beam_group_descr variables sharing a common dimension
         # (beam_group), using the information from self._beamgroups
         beam_groups_vars, beam_groups_coord = self._beam_groups_vars()
@@ -1128,114 +1117,136 @@ class SetGroupsEK80(SetGroupsBase):
         return ds_data
 
     def set_beam(self) -> List[xr.Dataset]:
-        """Set the /Sonar/Beam_group1 group."""
+        """Build one channel-free Beam_group per unique receive/transmit setup.
 
-        # Assemble ping-invariant beam data variables
+        This is an experimental representation for issue #1721. Each group
+        contains one channel and one configuration; no cross-channel concat.
+        """
+        from decimal import Decimal
+
         params = [
-            "transducer_beam_type",
-            "beam_width_alongship",
-            "beam_width_athwartship",
-            "transducer_alpha_x",
-            "transducer_alpha_y",
-            "transducer_alpha_z",
-            "angle_offset_alongship",
-            "angle_offset_athwartship",
-            "angle_sensitivity_alongship",
-            "angle_sensitivity_athwartship",
-            "transducer_offset_x",
-            "transducer_offset_y",
-            "transducer_offset_z",
-            "equivalent_beam_angle",
-            "transceiver_software_version",
+            "transducer_beam_type", "beam_width_alongship", "beam_width_athwartship",
+            "transducer_alpha_x", "transducer_alpha_y", "transducer_alpha_z",
+            "angle_offset_alongship", "angle_offset_athwartship",
+            "angle_sensitivity_alongship", "angle_sensitivity_athwartship",
+            "transducer_offset_x", "transducer_offset_y", "transducer_offset_z",
+            "equivalent_beam_angle", "transceiver_software_version",
         ]
-
-        # assemble ping-invariant datasets
-        ds_invariant = {}
-        if self.sorted_channel["complex"]:
-            ds_invariant["complex"] = self._assemble_ds_ping_invariant(params, "complex")
-        if self.sorted_channel["power"]:
-            ds_invariant["power"] = self._assemble_ds_ping_invariant(params, "power")
-
-        ds_complex_FM = []
-        ds_complex_CW = []
-        ds_power = []
-
-        def _remove_duplicates(ds):
-            ping_times = ds["ping_time"].values
-            if len(ping_times) > len(np.unique(ping_times)):
-                check_unique_ping_time_duplicates(ds)
-                ds = ds.drop_duplicates(dim="ping_time")
-            return ds
-
-        # gather complex channel data and split based on FM and CW
-        for ch in self.sorted_channel.get("complex", []):
-            ds_data = self._assemble_ds_complex(ch)
-            ds_data = self._attach_vars_to_ds_data(ds_data, ch, rs_size=ds_data.range_sample.size)
-            ds_data = _remove_duplicates(ds_data)
-            # split FM
-            ds_complex_subset_FM = ds_data.where(ds_data["transmit_type"] == "LFM", drop=True)
-            if len(ds_complex_subset_FM["ping_time"]) > 0:
-                # TODO: check convention and calibration code if CW data
-                #       should also have frequency_start and frequency_stop
-                ds_complex_subset_FM = self._add_freq_start_stop_ds(ds_complex_subset_FM, ch)
-                ds_complex_FM.append(ds_complex_subset_FM)
-            # split CW
-            ds_complex_subset_CW = ds_data.where(ds_data["transmit_type"] == "CW", drop=True)
-            if len(ds_complex_subset_CW["ping_time"]) > 0:
-                ds_complex_CW.append(ds_complex_subset_CW)
-            # TODO: add sanity check len(FM pings) + len(CW pings) = len(complex pings)
-
-        # gather power channel data
-        for ch in self.sorted_channel.get("power", []):
-            ds_data = self._assemble_ds_power(ch)
-            ds_data = self._attach_vars_to_ds_data(ds_data, ch, rs_size=ds_data.range_sample.size)
-            ds_data = _remove_duplicates(ds_data)
-            ds_power.append(ds_data)
-
-        # merge datasets
-        ds_beam_complex_FM = (
-            self.merge_save(ds_complex_FM, ds_invariant.get("complex"))
-            if len(ds_complex_FM) > 0
-            else None
-        )
-        ds_beam_complex_CW = (
-            self.merge_save(ds_complex_CW, ds_invariant.get("complex"))
-            if len(ds_complex_CW) > 0
-            else None
-        )
-        ds_beam_power = (
-            self.merge_save(ds_power, ds_invariant.get("power")) if len(ds_power) > 0 else None
-        )
-
-        # apply conventions
-        for ds in [ds_beam_complex_FM, ds_beam_complex_CW, ds_beam_power]:
-            if ds is not None:
-                self.beam_groups_to_convention(
-                    ds, self.beam_only_names, self.beam_ping_time_names, self.ping_time_only_names
-                )
-
-        # store the mapping in self
-        self.beam_group_map = {
-            idx + 1: name
-            for idx, (name, _) in enumerate(
-                [
-                    (n, d)
-                    for n, d in [
-                        ("complex_FM", ds_beam_complex_FM),
-                        ("complex_CW", ds_beam_complex_CW),
-                        ("power", ds_beam_power),
-                    ]
-                    if d is not None
-                ]
-            )
+        invariants = {
+            kind: self._assemble_ds_ping_invariant(params, kind)
+            for kind in ("complex", "power") if self.sorted_channel[kind]
         }
 
-        # return datasets in order
-        beam_groups = [
-            ds for ds in [ds_beam_complex_FM, ds_beam_complex_CW, ds_beam_power] if ds is not None
-        ]
+        def normalized(value):
+            if isinstance(value, (str, np.str_)):
+                return str(value)
+            number = Decimal(str(value))
+            if not number.is_finite():
+                raise ValueError("Non-finite EK80 transmission configuration")
+            return str(number.normalize())
 
+        def split(ds, channel, kind):
+            # Configuration metadata is already attached to each ping.
+            fields = ["transmit_type", "sample_interval", "transmit_duration_nominal",
+                      "transmit_power", "slope", "channel_mode"]
+            if "transmit_frequency_start" in ds:
+                fields.extend(["transmit_frequency_start", "transmit_frequency_stop"])
+            keys = {}
+            for idx in range(ds.sizes["ping_time"]):
+                key = (channel, kind, ds.sizes.get("beam", 1)) + tuple(
+                    normalized(ds[field].values[idx]) for field in fields
+                )
+                keys.setdefault(key, []).append(idx)
+            for key, indices in keys.items():
+                yield key, ds.isel(ping_time=indices)
+
+        grouped = {}
+        for kind in ("complex", "power"):
+            for ch in self.sorted_channel.get(kind, []):
+                ds = (self._assemble_ds_complex(ch) if kind == "complex"
+                      else self._assemble_ds_power(ch))
+                ds = xr.merge(
+                    [ds, self._assemble_ds_common(ch, ds.sizes["range_sample"])],
+                    compat="no_conflicts", join="outer", combine_attrs="override",
+                )
+                # Attach frequency arrays before filtering so indices stay aligned.
+                if kind == "complex":
+                    raw = self.parser_obj.ping_data_dict
+                    ds = ds.assign(
+                        transmit_frequency_start=("ping_time", np.asarray(raw["frequency_start"][ch], dtype=float)),
+                        transmit_frequency_stop=("ping_time", np.asarray(raw["frequency_end"][ch], dtype=float)),
+                    )
+                if ds.sizes["ping_time"] != np.unique(ds.ping_time.values).size:
+                    check_unique_ping_time_duplicates(ds)
+                    ds = ds.drop_duplicates(dim="ping_time")
+                invariant = invariants[kind].sel(channel=ch, drop=True)
+                for key, subset in split(ds, ch, kind):
+                    # The invariant data are scalar for this channel.
+                    subset = xr.merge(
+                        [invariant, subset], compat="no_conflicts",
+                        combine_attrs="override",
+                    )
+                    subset = subset.assign_coords(channel=ch)
+                    if "channel" in subset.dims:
+                        raise AssertionError("Beam_group unexpectedly has channel dimension")
+                    grouped[key] = set_time_encodings(subset)
+
+        self.beam_group_map = {}
+        self._beamgroups = []
+        beam_groups = []
+        for number, (key, ds) in enumerate(grouped.items(), start=1):
+            name = f"Beam_group{number}"
+            mode = str(ds["transmit_type"].values[0])
+            description = f"{key[1]} {mode}, channel {key[0]}, sample interval {ds['sample_interval'].values[0]} s"
+            self._beamgroups.append({"name": name, "descr": description})
+            self.beam_group_map[number] = f"{key[1]}_{mode}"
+            self.beam_groups_to_convention(
+                ds, self.beam_only_names, self.beam_ping_time_names,
+                self.ping_time_only_names,
+            )
+            beam_groups.append(ds)
         return beam_groups
+
+    def set_vendor_beam_groups(self, vendor_ds: xr.Dataset, beam_groups: List[xr.Dataset]):
+        """Mirror channel-free Sonar Beam_groups under Vendor_specific.
+
+        Keep the original Vendor_specific dataset for compatibility. Each
+        subgroup contains the matching channel's calibration/filter tables.
+        The subgroup name corresponds exactly to its Sonar Beam_group name.
+        """
+        vendor_groups = {}
+        for index, beam_ds in enumerate(beam_groups, start=1):
+            if beam_ds is None or "channel" not in beam_ds.coords:
+                continue
+            # Legacy multi-channel groups remain supported without mirroring.
+            if "channel" in beam_ds.dims or beam_ds["channel"].ndim != 0:
+                continue
+            channel = str(beam_ds["channel"].item())
+            if "channel" not in vendor_ds.indexes or channel not in vendor_ds.indexes["channel"]:
+                raise ValueError(f"No Vendor_specific parameters for channel {channel}")
+            # Drop the channel dimension, retaining only its scalar identity.
+            subgroup = vendor_ds.sel(channel=channel, drop=True)
+            # Broadband calibration is indexed separately by cal_channel_id.
+            if "cal_channel_id" in subgroup.dims:
+                if channel in subgroup["cal_channel_id"].values:
+                    subgroup = subgroup.sel(cal_channel_id=channel, drop=True)
+                else:
+                    subgroup = subgroup.drop_dims("cal_channel_id")
+            # The original XML is stored once at the Vendor_specific root.
+            subgroup = subgroup.drop_vars("config_xml", errors="ignore")
+            subgroup = subgroup.assign_coords(channel=channel)
+            name = f"Beam_group{index}"
+            subgroup.attrs = {
+                **subgroup.attrs,
+                "sonar_beam_group": name,
+                "comment": "Channel-specific vendor parameters for matching Sonar Beam_group",
+            }
+            for field in ("transmit_type", "sample_interval", "transmit_duration_nominal"):
+                if field in beam_ds and beam_ds[field].size:
+                    first = beam_ds[field].values.flat[0]
+                    subgroup.attrs[field] = first.item() if hasattr(first, "item") else first
+            vendor_groups[f"Vendor_specific/{name}"] = subgroup
+        return vendor_groups
 
     def set_vendor(self) -> xr.Dataset:
         """Set the Vendor_specific group."""

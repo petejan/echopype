@@ -166,40 +166,26 @@ def _save_groups_to_file(echodata, output_path, engine, compress=True, **kwargs)
         **kwargs,
     )
 
-    # /Sonar/Beam_groupX group
-    if echodata.sonar_model == "AD2CP":
-        for i in range(1, len(echodata["Sonar"]["beam_group"]) + 1):
-            io.save_file(
-                echodata[f"Sonar/Beam_group{i}"],
-                path=output_path,
-                mode="a",
-                engine=engine,
-                group=f"Sonar/Beam_group{i}",
-                compression_settings=COMPRESSION_SETTINGS[engine] if compress else None,
-                **kwargs,
-            )
-    else:
+    # Serialize every Sonar Beam_group, including configuration-wise groups.
+    sonar = echodata["Sonar"]
+    if sonar is None or "beam_group" not in sonar:
+        raise ValueError("Missing Sonar.beam_group metadata")
+    names = [v.decode("utf-8") if isinstance(v, bytes) else str(v)
+             for v in sonar["beam_group"].values.ravel()]
+    if len(names) != len(set(names)):
+        raise ValueError("Duplicate Beam_group names in Sonar metadata")
+    for name in names:
+        if not name.startswith("Beam_group") or not name[10:].isdigit():
+            raise ValueError(f"Invalid Beam_group name: {name}")
+        path = f"Sonar/{name}"
+        dataset = echodata[path]
+        if dataset is None:
+            raise ValueError(f"Missing group: {path}")
         io.save_file(
-            echodata[f"Sonar/{BEAM_SUBGROUP_DEFAULT}"],
-            path=output_path,
-            mode="a",
-            engine=engine,
-            group=f"Sonar/{BEAM_SUBGROUP_DEFAULT}",
+            dataset, path=output_path, mode="a", engine=engine, group=path,
             compression_settings=COMPRESSION_SETTINGS[engine] if compress else None,
             **kwargs,
         )
-        if echodata["Sonar/Beam_group2"] is not None:
-            # some sonar model does not produce Sonar/Beam_group2
-            io.save_file(
-                echodata["Sonar/Beam_group2"],
-                path=output_path,
-                mode="a",
-                engine=engine,
-                group="Sonar/Beam_group2",
-                compression_settings=COMPRESSION_SETTINGS[engine] if compress else None,
-                **kwargs,
-            )
-
     # Vendor_specific group
     io.save_file(
         echodata["Vendor_specific"],  # TODO: chunking necessary?
@@ -210,6 +196,23 @@ def _save_groups_to_file(echodata, output_path, engine, compress=True, **kwargs)
         compression_settings=COMPRESSION_SETTINGS[engine] if compress else None,
         **kwargs,
     )
+
+
+    # Mirror Vendor_specific/Beam_groupN when configuration-wise subgroups exist.
+    # Older EchoData objects have no vendor subgroups and remain supported.
+    vendor_paths = [f"Vendor_specific/{name}" for name in names]
+    present = [echodata[path] is not None for path in vendor_paths]
+    if any(present) and not all(present):
+        missing = [path for path, exists in zip(vendor_paths, present) if not exists]
+        raise ValueError(f"Incomplete Vendor_specific Beam_groups: {missing}")
+    if all(present):
+        for path in vendor_paths:
+            io.save_file(
+                echodata[path], path=output_path, mode="a", engine=engine,
+                group=path,
+                compression_settings=COMPRESSION_SETTINGS[engine] if compress else None,
+                **kwargs,
+            )
 
 
 def _set_convert_params(param_dict: Dict[str, str]) -> Dict[str, str]:
@@ -573,7 +576,10 @@ def open_raw(
     else:
         tree_dict["Sonar"] = setgrouper.set_sonar()
 
-    tree_dict["Vendor_specific"] = setgrouper.set_vendor()
+    vendor_ds = setgrouper.set_vendor()
+    tree_dict["Vendor_specific"] = vendor_ds
+    if model_family == "Ex80" and hasattr(setgrouper, "set_vendor_beam_groups"):
+        tree_dict.update(setgrouper.set_vendor_beam_groups(vendor_ds, beam_groups))
 
     # Create tree and echodata
     # TODO: make the creation of tree dynamically generated from yaml
